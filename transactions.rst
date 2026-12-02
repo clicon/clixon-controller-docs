@@ -42,7 +42,7 @@ While a `device connect` operates on individual devices, the `config push` trans
 3. Alternatively, the user edits the device configuration manually
 4. The updated device config is validated by the controller
 5. The remote device candidate datastore is locked for exclusive access
-6. The remote device is checked for updates, if it is out of sync, the transaction is aborted
+6. The remote device is checked for updates, if it is out of sync, the transaction is aborted (see `Out-of-sync`_)
 7. The new config is pushed to the remote devices
 8. The new config is validated on the remote devices
 9. If validation succeeds on all remote devices, the new config is committed to all devices
@@ -117,9 +117,65 @@ or other data which for some reason are transformed at the time of the
 Therefore, these fields cannot be used as a basis for equivalence and
 needs to be ignored in the out-of-sync comparison.
 
-As a side note, an improved method than the raw algorithm described would be preferred,
-such as the device itself computing a hash value of its existing
-configuration.
+A more efficient method, where the device itself provides a value that
+changes with its configuration, is described in `Out-of-sync using sync-rpc`_.
+
+Out-of-sync using sync-rpc
+--------------------------
+Retrieving and comparing the complete device configuration can be slow for large
+devices. As an alternative, the controller can instead send a small RPC to
+the device and compare its reply with the reply stored last time. This is
+enabled by setting the ``sync-rpc`` parameter of a device (or device profile) to
+the name of an :ref:`RPC template <controller_cli>`.
+
+The RPC should return something that changes if and only if the device
+configuration is changed, such as a commit identifier, a commit timestamp, or a
+configuration hash. For example, on Juniper devices
+``get-commit-revision-information`` returns the most recent commit
+revision. Clixon devices can use the ``commit-info`` RPC, which returns a digest of the
+running configuration.
+
+The sync-rpc method works as follows:
+
+1. After a *pull*, and after a successful *push* commit, the controller sends the sync-rpc and stores the reply
+   next to the SYNCED configuration (a file named ``device-<name>-SYNCRPC.xml`` in the controller
+   data directory).
+2. In step (5) of the push algorithm, the controller sends the sync-rpc instead of retrieving the
+   full configuration, and compares the reply with the stored one.
+3. If they differ, the device is considered out-of-sync and the transaction is aborted with the
+   reason ``sync-rpc reply differs``.
+
+If no reply has been stored (for example after a restart of the controller, since stored replies
+are removed at startup), or if the template does not exist, the device is considered out-of-sync. Do a
+``pull`` to refresh it.
+
+Notes:
+
+* The RPC template is sent as is, with no variables expanded, so it should not need input parameters.
+* The ``sync-rpc`` value is read when the device connects. After changing it, reconnect the device
+  (``connection reconnect``).
+* The method detects *that* the configuration has changed, not *what* has changed. The SYNCED configuration is
+  still used for computing the diff to push.
+* The ``ignore-compare`` extension does not apply, since the full configurations are not compared.
+  If the device commit identifier changes for reasons other than configuration changes, the device will
+  be reported as out-of-sync.
+* ``show devices <name> check`` still compares the full configuration.
+
+Example configuration, using the Junos RPC above::
+
+   <devices xmlns="http://clicon.org/controller">
+      <rpc-template>
+         <name>commit-rev</name>
+         <config>
+            <get-commit-revision-information xmlns="http://yang.juniper.net/junos/rpc/system"/>
+         </config>
+      </rpc-template>
+      <device>
+         <name>ptx-ac-1</name>
+         <sync-rpc>commit-rev</sync-rpc>
+         ...
+      </device>
+   </devices>
 
 Ignoring fields
 ---------------
@@ -247,8 +303,9 @@ transaction additionally carries its ``result`` (eg ``SUCCESS``, ``FAILED`` or
 transaction. A client can use this to count finished devices regardless of the
 specific end state (which may be ``OPEN`` or, eg on disconnect, ``CLOSED``).
 
-When subscribing, the current state of all ongoing transactions is sent
-immediately.
+A new subscriber receives progress from the next state change of each ongoing
+transaction. The current state may also be sent when subscribing, but a client
+should not rely on it.
 
 Progress is only sent on the ``controller-transaction-progress`` stream. When
 the transaction completes, a ``controller-transaction`` notification with the
